@@ -403,17 +403,31 @@ def _latest_report_info():
 
 
 def _report_shape(path):
-    """(行数, 列数)；失败返回 (0,0)"""
+    """(行数, 列数)；失败返回 (0,0)。
+
+    不用 ws.max_row：部分页面导出的 xlsx 没有 dimension，read_only 下读不到行，
+    此时回退 pandas 取 shape。
+    """
+    rows = cols = 0
     try:
         from openpyxl import load_workbook
         wb = load_workbook(path, read_only=True)
         ws = wb.worksheets[0]
-        rows = max(0, (ws.max_row or 1) - 1)
-        cols = ws.max_column or 0
+        it = ws.iter_rows(values_only=True)
+        header = next(it, None)
+        cols = len(header or [])
+        rows = sum(1 for _ in it)
         wb.close()
-        return rows, cols
     except Exception:
-        return 0, 0
+        pass
+    if rows == 0 or cols <= 1:
+        try:
+            import pandas as pd
+            df = pd.read_excel(path, sheet_name=0)
+            return len(df), len(df.columns)
+        except Exception:
+            pass
+    return rows, cols
 
 
 def _api_report_total():
