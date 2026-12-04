@@ -402,16 +402,43 @@ def _latest_report_info():
     return best_date, best_mtime
 
 
-def _validate_latest_report():
-    """检查目录中最新的产品问题报表是否为有效 xlsx（PK 头且体积合理）。
+def _report_shape(path):
+    """(行数, 列数)；失败返回 (0,0)"""
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=True)
+        ws = wb.worksheets[0]
+        rows = max(0, (ws.max_row or 1) - 1)
+        cols = ws.max_column or 0
+        wb.close()
+        return rows, cols
+    except Exception:
+        return 0, 0
 
-    返回有效文件的绝对路径；若最新文件是伪 xlsx（PLM 服务端错误 JSON），
-    自动归档到 _error_exports 后返回次新的有效文件路径；全无有效文件返回 None。
+
+def _api_report_total():
+    """PLM 当前缺陷总数（用于判断报表是否被截断）"""
+    try:
+        tk = get_token()
+        if not tk:
+            return None
+        r = plm_post(DEFECT_REPORT_ID, tk, page_no=1, page_size=1)
+        return r.json()['result']['dataList']['BUG'].get('count') or None
+    except Exception:
+        return None
+
+
+def _validate_latest_report():
+    """检查目录中最新的产品问题报表是否「齐全且有效」。
+
+    齐全 = PK 头 + 体积合理 + 列数 >= 20 + 行数接近 PLM 总数。
+    伪 xlsx / 11 列旧 API 版 / 被 10000 行截断的页面导出都会被跳过。
     """
     d = r'F:\UN10\PVT\缺陷'
     files = [f for f in os.listdir(d) if '产品问题报表' in f and f.endswith('.xlsx')]
     files.sort(key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
     err_dir = os.path.join(d, '_error_exports')
+    total = _api_report_total()
     for f in files:
         p = os.path.join(d, f)
         try:
@@ -421,6 +448,13 @@ def _validate_latest_report():
         except Exception:
             continue
         if magic == b'PK' and size > 100_000:
+            rows, cols = _report_shape(p)
+            if cols < 20:
+                log(f'[AUTO] 跳过列不全报表({cols}列): {f}')
+                continue
+            if total and rows < total * 0.99:
+                log(f'[AUTO] 跳过行不全报表({rows}/{total}): {f}')
+                continue
             return p
         # 伪报表（错误 JSON 或过小）→ 归档隔离，避免污染生成器
         try:

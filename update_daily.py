@@ -25,6 +25,7 @@ DEFECT_DIR = r'F:/UN10/PVT/缺陷'
 LOG_FILE = os.path.join(WEB_DIR, 'daily_update.log')
 
 MIN_VALID_SIZE = 100_000  # 有效 xlsx 最小体积（伪报表是 ~10KB 错误 JSON）
+MIN_COLS = 20             # 齐全报表最少列数（页面导出 50 列 / API 全字段 25 列）
 
 
 def log(msg):
@@ -62,18 +63,75 @@ def _is_valid_xlsx(path):
         return False
 
 
-def today_reports_valid():
-    """今日是否有有效（PK 头且体积达标）的产品问题报表"""
+def _report_meta(path):
+    """返回 (行数, 列数)；读取失败返回 (0, 0)"""
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=True)
+        ws = wb.worksheets[0]
+        rows = max(0, (ws.max_row or 1) - 1)
+        cols = ws.max_column or 0
+        wb.close()
+        return rows, cols
+    except Exception:
+        return 0, 0
+
+
+def _api_total():
+    """快速取 PLM 当前缺陷总数（失败返回 None）"""
+    try:
+        import sys
+        if WEB_DIR not in sys.path:
+            sys.path.insert(0, WEB_DIR)
+        from server import get_token, plm_post, DEFECT_REPORT_ID
+        tk = get_token()
+        if not tk:
+            return None
+        r = plm_post(DEFECT_REPORT_ID, tk, page_no=1, page_size=1)
+        return r.json()['result']['dataList']['BUG'].get('count') or None
+    except Exception as e:
+        log(f'[警告] 取 PLM 总数失败: {e}')
+        return None
+
+
+def today_report_status():
+    """判断今日报表是否「齐全」。返回 (ok, 最佳文件路径, 说明)
+
+    齐全 = PK 头 + 体积达标 + **列数 >= 20** + **行数接近 PLM 总数**
+      - 列数不足：早期 API 版只有 11 列（丢发现阶段/缺陷类型等）
+      - 行数不足：页面导出被 10000 行上限截断
+    """
     today = datetime.now().strftime('%Y%m%d')
+    cands = []
     try:
         for f in os.listdir(DEFECT_DIR):
-            if ('产品问题报表' in f and today in f and f.endswith('.xlsx')
-                    and not f.startswith('~')
-                    and _is_valid_xlsx(os.path.join(DEFECT_DIR, f))):
-                return True
+            if not ('产品问题报表' in f and today in f and f.endswith('.xlsx')):
+                continue
+            if f.startswith('~'):
+                continue
+            p = os.path.join(DEFECT_DIR, f)
+            if not _is_valid_xlsx(p):
+                continue
+            rows, cols = _report_meta(p)
+            cands.append((p, rows, cols, os.path.getmtime(p)))
     except Exception as e:
-        log(f'扫描目录失败: {e}')
-    return False
+        return False, None, f'扫描目录失败: {e}'
+
+    if not cands:
+        return False, None, '今日无有效报表'
+
+    total = _api_total()
+    reason = '今日报表不完整'
+    for p, rows, cols, _mt in sorted(cands, key=lambda x: -x[3]):
+        if cols < MIN_COLS:
+            reason = f'列不全（{cols} 列，应 ≥{MIN_COLS}）：{os.path.basename(p)}'
+            continue
+        if total and rows < total * 0.99:
+            reason = f'行不全（{rows}/{total} 行）：{os.path.basename(p)}'
+            continue
+        return True, p, f'{os.path.basename(p)}（{rows} 行 / {cols} 列' + \
+            (f'，PLM {total}）' if total else '）')
+    return False, None, reason
 
 
 def main():
@@ -86,12 +144,15 @@ def main():
     else:
         log(f'[警告] token 刷新失败 rc={rc}: {out[-150:]}（将尝试沿用现有 token）')
 
-    # 1) 今日报表缺失或为伪文件 → 导出（API 优先，Skill C 兜底）
-    if not today_reports_valid():
-        log('今日无有效报表，优先执行 API 导出（新责任人口径）...')
+    # 1) 今日报表缺失 / 列不全 / 行截断 → 导出（API 全字段优先，Skill C 兜底）
+    ok, best, why = today_report_status()
+    if ok:
+        log(f'今日报表已齐全: {why}，跳过导出')
+    else:
+        log(f'今日报表不齐全（{why}），优先执行 API 全字段导出...')
         rc, out = run([PY, API_EXPORT], cwd=WEB_DIR, timeout=300)
         if rc == 0:
-            log(f'API 导出成功: {out[-160:]}')
+            log(f'API 导出成功: {out[-200:]}')
         else:
             log(f'API 导出失败 rc={rc}，兜底执行 Skill C 页面导出...')
             rc2, out2 = run([PY, EXPORT], cwd=os.path.dirname(EXPORT), timeout=600)
@@ -101,8 +162,12 @@ def main():
                 log(f'[错误] 两条导出通路均失败，跳过看板生成: {out2[-200:]}')
                 log('=== 每日自动更新结束（失败） ===')
                 return
-    else:
-        log('今日已有有效报表，跳过导出')
+        # 导出后复核，避免「看起来跑了但产物仍不齐全」
+        ok2, best2, why2 = today_report_status()
+        if ok2:
+            log(f'导出后复核通过: {why2}')
+        else:
+            log(f'[警告] 导出后仍不齐全: {why2}')
 
     # 2) TR3 复审报表（Tab4 数据源，失败不影响主流程）
     rc, out = run([PY, TR3], cwd=os.path.dirname(TR3), timeout=300)
