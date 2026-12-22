@@ -1265,7 +1265,7 @@ body {{ font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetic
   </div>
   <div id="panel-groups" class="tab-panel">
     <div class="stats-row">
-      <div class="chart-col"><h3>📊 各组未修复缺陷分布 <small style="color:#999;font-weight:400;">（未修复状态，按缺陷等级分层）</small></h3><div class="chart-wrap"><canvas id="groupChart"></canvas></div></div>
+      <div class="chart-col"><h3>📊 各组未修复缺陷分布 <small style="color:#999;font-weight:400;">（未修复状态，按缺陷等级分层）</small><span id="groupChartTotal" style="margin-left:8px;font-size:13px;color:#e65100;font-weight:700;white-space:nowrap;"></span></h3><div class="chart-wrap"><canvas id="groupChart"></canvas></div></div>
       <div class="list-col">
         <h3>📋 缺陷明细 <small style="color:#999;font-weight:400;">（可按计划解决阶段 / 全部缺陷状态筛选）</small></h3>
         <div class="lc" style="flex-wrap:wrap; gap:6px;">
@@ -2186,6 +2186,12 @@ function renderGroupChart() {{
              total: bySev.severe + bySev.norm + bySev.sug, persons:persons }};
   }});
   rows.sort(function(a, b) {{ return b.total - a.total; }});   // 数量从多到少
+  // 标题处显示未修复缺陷总数（随筛选变化）
+  const _gtEl = document.getElementById('groupChartTotal');
+  if (_gtEl) {{
+    const _grand = rows.reduce(function(s, r) {{ return s + r.total; }}, 0);
+    _gtEl.textContent = '未修复合计 ' + _grand + ' 条';
+  }}
   const labels = rows.map(function(r) {{
     if (GROUP_LEADERS[r.g]) return r.g + '-' + GROUP_LEADERS[r.g];
     if (r.persons.length > 0) return r.g + '-' + r.persons.join('/');
