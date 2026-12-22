@@ -18,6 +18,8 @@ from collections import OrderedDict
 # ==================== Skill A 配置 ====================
 TARGET_MODELS = ['UN10', 'UN10R', 'UN10P', 'UN10RS']
 EXCLUDE_STATUS = ['测试审核不通过关闭', '已修复待验证', '已关闭', '评审关闭']
+# 负责人走势/未修复口径：把「已解决/已取消」也视为已关闭类，与「缺陷总览」KPI 的未修复数完全一致
+PERSON_EXCLUDE_STATUS = ['测试审核不通过关闭', '已修复待验证', '已关闭', '评审关闭', '已解决', '已取消']
 
 # ==================== PLM API 配置 ====================
 PLM_REPORT_URL = 'https://plm.xgd.com/jmreport/show'
@@ -459,8 +461,9 @@ def collect_person_trend():
     recent_dates = [(base - timedelta(days=i)).strftime('%Y%m%d') for i in range(4, -1, -1)]
 
     dates_meta = []
-    day_counts = {}       # date_str -> {(project, model, person): count}
-    day_sev_counts = {}   # date_str -> {(project, model, person, sev): count}
+    day_counts = {}       # date_str -> {(project, model, person, phase): count}
+    day_sev_counts = {}   # date_str -> {(project, model, person, sev, phase): count}
+    day_group_counts = {} # date_str -> {(project, model, group, phase): count}（缺陷级，按组去重）
 
     # —— 阶段1：按日期收集（无报表日跳过，后续统一按 0 填充）——
     for date_str in recent_dates:
@@ -471,11 +474,11 @@ def collect_person_trend():
         fp = os.path.join(DEFECT_DIR, date_files[date_str])
         try:
             df_raw = pd.read_excel(fp, sheet_name=0)
-            # 统计全部机型（不限于 UN10 系列），仅剔除关闭类状态
-            df = df_raw[~df_raw['问题状态'].isin(EXCLUDE_STATUS)].copy()
+            # 统计全部机型（不限于 UN10 系列），仅剔除关闭类状态（含已解决/已取消，与 KPI 未修复同口径）
+            df = df_raw[~df_raw['问题状态'].isin(PERSON_EXCLUDE_STATUS)].copy()
             if len(df) == 0:
                 continue
-            df = df[df['流程未执行人'].notna() & df['机型'].notna()]
+            df = df[df['机型'].notna()]
             df['_model'] = df['机型'].astype(str).str.strip()
             # 所属项目（空 → 未指定）
             if '所属项目' in df.columns:
@@ -483,14 +486,26 @@ def collect_person_trend():
                 df.loc[df['_project'].isin(['nan', 'NaN', 'None', '']), '_project'] = '未指定'
             else:
                 df['_project'] = '未指定'
-            df['_person'] = df['流程未执行人'].astype(str).str.split(',')
+            df['_phase'] = _phase_series(df)
+            df = df[(df['_model'] != 'nan') & (df['_model'] != '')]
+            # 组维度：与「各组未修复缺陷分布」同口径（取第一个有分组的人所属部门，整条缺陷计一次）
+            # 责任人缺失的记录也归「未分配」，保证组合计 = KPI 未修复数
+            p2g = _personnel_data()[0] or {}
+            df['_grp'] = df['流程未执行人'].astype(str).str.split(',').str[0].str.strip().map(
+                lambda x: p2g.get(x, '未分配'))
+            day_group_counts[date_str] = {
+                (p_, m_, g_, ph_): int(c_)
+                for (p_, m_, g_, ph_), c_ in df.groupby(['_project', '_model', '_grp', '_phase']).size().items()
+            }
+            # 人员维度：需要「流程未执行人」非空
+            df = df[df['流程未执行人'].notna()].copy()
+            # 同一行内重名去重（如「李德权,李德权」只算一次）
+            df['_person'] = df['流程未执行人'].astype(str).str.split(',').apply(
+                lambda lst: list(dict.fromkeys([x.strip() for x in lst if x and x.strip()])))
             df = df.explode('_person')
-            df['_person'] = df['_person'].str.strip()
-            df = df[(df['_model'] != 'nan') & (df['_model'] != '')
-                    & (df['_person'] != 'nan') & (df['_person'] != '')]
+            df = df[(df['_person'] != 'nan') & (df['_person'] != '')]
             if len(df) == 0:
                 continue
-            df['_phase'] = _phase_series(df)
             day_counts[date_str] = {
                 (p_, m_, n_, ph_): int(c_)
                 for (p_, m_, n_, ph_), c_ in df.groupby(['_project', '_model', '_person', '_phase']).size().items()
@@ -578,12 +593,39 @@ def collect_person_trend():
                     for sev in ('严重', '一般', '优化建议'):
                         by_phase_sev_project_model[ph][proj][model][person].setdefault(sev, [0] * len(recent_dates))
 
+    # —— 组维度（缺陷级，整条缺陷只计一次；口径与「各组未修复缺陷分布」一致）——
+    all_group_keys = set()
+    for d in day_group_counts.values():
+        all_group_keys |= set(d.keys())
+    by_group_model = {}
+    by_project_group_model = {}
+    by_phase_group_model = {}
+    by_phase_project_group_model = {}
+    for (proj, model, grp, ph) in all_group_keys:
+        arr = [day_group_counts.get(ds, {}).get((proj, model, grp, ph), 0) for ds in recent_dates]
+        by_phase_project_group_model.setdefault(ph, {}).setdefault(proj, {}).setdefault(model, {})[grp] = arr[:]
+        by_phase_group_model.setdefault(ph, {}).setdefault(model, {})[grp] = arr[:]
+        for bucket, key_path in ((by_project_group_model, (proj, model)), (by_group_model, (model,))):
+            dct = bucket
+            for k in key_path:
+                dct = dct.setdefault(k, {})
+            slot = dct.get(grp)
+            if slot is None:
+                dct[grp] = arr[:]
+            else:
+                for i, v in enumerate(arr):
+                    slot[i] += v
+
     _log(f'[INFO] 负责人走势: {len(dates_meta)} 个日期, {len(by_model)} 个机型, '
-         f'{len(by_project_model)} 个项目维度, {len(by_phase_model)} 个计划解决阶段')
+         f'{len(by_project_model)} 个项目维度, {len(by_phase_model)} 个计划解决阶段, '
+         f'{len(by_group_model)} 个分组维度')
     return {'dates': dates_meta, 'byModel': by_model, 'bySevModel': by_sev_model,
             'byProjectModel': by_project_model, 'bySevProjectModel': by_sev_project_model,
             'byPhaseModel': by_phase_model, 'byPhaseProjectModel': by_phase_project_model,
-            'byPhaseSevModel': by_phase_sev_model, 'byPhaseSevProjectModel': by_phase_sev_project_model}
+            'byPhaseSevModel': by_phase_sev_model, 'byPhaseSevProjectModel': by_phase_sev_project_model,
+            'byGroupModel': by_group_model, 'byProjectGroupModel': by_project_group_model,
+            'byPhaseGroupModel': by_phase_group_model,
+            'byPhaseProjectGroupModel': by_phase_project_group_model}
 
 
 def normalize_round(val):
@@ -2064,6 +2106,38 @@ function getSkillADetails() {{
   );
 }}
 
+// 堆叠条末端显示合计（各组未修复缺陷分布用）
+const barTotalPlugin = {{
+  id: 'barTotal',
+  afterDatasetsDraw: function(chart) {{
+    const opt = (chart.options.plugins && chart.options.plugins.barTotal) || {{}};
+    if (opt.enabled === false) return;
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.font = 'bold 11px "Microsoft YaHei","PingFang SC",sans-serif';
+    ctx.fillStyle = '#37474f';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const n = (chart.data.labels || []).length;
+    for (let i = 0; i < n; i++) {{
+      let total = 0, xMax = null, yy = null;
+      chart.data.datasets.forEach(function(ds, di) {{
+        const meta = chart.getDatasetMeta(di);
+        if (meta.hidden) return;
+        const el = meta.data[i];
+        if (!el) return;
+        total += Number(ds.data[i]) || 0;
+        const right = Math.max(el.x, el.base);
+        if (xMax === null || right > xMax) xMax = right;
+        if (yy === null) yy = el.y;
+      }});
+      if (!total || xMax === null) continue;
+      ctx.fillText(total, xMax + 5, yy);
+    }}
+    ctx.restore();
+  }}
+}};
+
 function renderGroupChart() {{
   const ctx = document.getElementById('groupChart').getContext('2d');
   // 口径与后端"未修复=总数−关闭类−已修复待验证"一致：已挂起计入未修复
@@ -2142,14 +2216,16 @@ function renderGroupChart() {{
         datalabels:{{
           anchor:'center',color:'#fff',font:{{weight:'bold',size:9}},
           formatter:function(v){{ return v>0?v:''; }}
-        }}
+        }},
+        barTotal:{{ enabled:true }}
       }},
+      layout:{{ padding:{{ right:28 }} }},
       scales:{{
         x:{{ stacked:true, beginAtZero:true, ticks:{{stepSize:1,font:{{size:11}}}}, grid:{{color:'rgba(0,0,0,.06)'}} }},
         y:{{ stacked:true, ticks:{{font:{{size:11}}}}, grid:{{display:false}} }}
       }}
     }},
-    plugins: [ChartDataLabels]
+    plugins: [ChartDataLabels, barTotalPlugin]
   }});
   updateGroupSelectCounts(filtered);
 }}
@@ -2260,7 +2336,7 @@ function exportGroupDetails() {{
 }}
 
 // ===== 负责人近5天走势（Tab: persons） =====
-const PERSON_EXCLUDE_STATUSES = ['测试审核不通过关闭', '已修复待验证', '已关闭', '评审关闭'];
+const PERSON_EXCLUDE_STATUSES = ['测试审核不通过关闭', '已修复待验证', '已关闭', '评审关闭', '已解决', '已取消'];
 // 高饱和鲜艳调色板，用于区分不同责任人（按索引循环取色）
 const PERSON_COLORS = [
   '#e53935','#1e88e5','#43a047','#f4511e','#8e24aa',
@@ -2434,6 +2510,58 @@ function togglePersonSort(key) {{
   renderPersonTrend();
 }}
 
+function aggregateGroupTrend() {{
+  // 组视图：缺陷级按组聚合（与「各组未修复缺陷分布」同口径：整条缺陷只计一次）
+  const pt = DATA.PERSON_TREND || {{}};
+  const allowed = _trendModelFilter();
+  const phases = selPhases || [];
+  const out = {{}};
+  const merge = function(gc) {{
+    Object.keys(gc).forEach(function(g) {{
+      if (!out[g]) out[g] = gc[g].slice();
+      else gc[g].forEach(function(v, i) {{ out[g][i] = (out[g][i] || 0) + v; }});
+    }});
+  }};
+  if (phases.length) {{
+    if (selProjects.length > 0 && pt.byPhaseProjectGroupModel) {{
+      phases.forEach(function(ph) {{
+        const projMap = pt.byPhaseProjectGroupModel[ph] || {{}};
+        selProjects.forEach(function(proj) {{
+          const byM = projMap[proj];
+          if (!byM) return;
+          Object.keys(byM).forEach(function(m) {{
+            if (allowed.length && allowed.indexOf(m) === -1) return;
+            merge(byM[m]);
+          }});
+        }});
+      }});
+      return out;
+    }}
+    const pm = pt.byPhaseGroupModel || {{}};
+    phases.forEach(function(ph) {{
+      const byM = pm[ph] || {{}};
+      const models = allowed.length ? allowed : Object.keys(byM);
+      models.forEach(function(m) {{ if (byM[m]) merge(byM[m]); }});
+    }});
+    return out;
+  }}
+  if (selProjects.length > 0 && pt.byProjectGroupModel) {{
+    selProjects.forEach(function(proj) {{
+      const byM = pt.byProjectGroupModel[proj];
+      if (!byM) return;
+      Object.keys(byM).forEach(function(m) {{
+        if (allowed.length && allowed.indexOf(m) === -1) return;
+        merge(byM[m]);
+      }});
+    }});
+    return out;
+  }}
+  const byModel = pt.byGroupModel || {{}};
+  const models = allowed.length ? allowed : Object.keys(byModel);
+  models.forEach(function(m) {{ if (byModel[m]) merge(byModel[m]); }});
+  return out;
+}}
+
 function renderPersonTrend() {{
   const dates = (DATA.PERSON_TREND && DATA.PERSON_TREND.dates) ? DATA.PERSON_TREND.dates : [];
   const labels = dates.map(d => d.label);
@@ -2471,15 +2599,9 @@ function renderPersonTrend() {{
   thead.innerHTML = headHtml;
   let bodyHtml = '';
   if (personSortKey === 'group') {{
-    // 组视图：只显示各组连续近5天内每日的总计数量，按最新一天组总量排序
-    const groupDaily = {{}};
-    personKeys.forEach(p => {{
-      const g = gOf(p);
-      const counts = byPerson[p] || dates.map(() => 0);
-      if (!groupDaily[g]) groupDaily[g] = dates.map(() => 0);
-      dates.forEach((_, i) => {{ groupDaily[g][i] += counts[i] || 0; }});
-    }});
-    const groups = Object.keys(groupDaily).sort((a, b) => {{
+    // 组视图：缺陷级按组聚合（整条缺陷只计一次，与「各组未修复缺陷分布」数字一致）
+    const groupDaily = aggregateGroupTrend();
+    const groups = Object.keys(groupDaily).filter(g => (groupDaily[g] || []).reduce((a, b) => a + (b || 0), 0) > 0).sort((a, b) => {{
       const la = groupDaily[a][groupDaily[a].length - 1] || 0;
       const lb = groupDaily[b][groupDaily[b].length - 1] || 0;
       return personSortDir === 'desc' ? lb - la : la - lb;
