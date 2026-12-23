@@ -529,7 +529,12 @@ def collect_person_trend():
     for (proj, model, person, ph) in all_keys:
         arr = [day_counts.get(ds, {}).get((proj, model, person, ph), 0) for ds in recent_dates]
         by_phase_project_model.setdefault(ph, {}).setdefault(proj, {}).setdefault(model, {})[person] = arr[:]
-        by_phase_model.setdefault(ph, {}).setdefault(model, {})[person] = arr[:]
+        _phm = by_phase_model.setdefault(ph, {}).setdefault(model, {}).get(person)
+        if _phm is None:
+            by_phase_model[ph][model][person] = arr[:]
+        else:
+            for i, v in enumerate(arr):
+                _phm[i] += v
         pm_slot = by_project_model.setdefault(proj, {}).setdefault(model, {}).get(person)
         if pm_slot is None:
             by_project_model[proj][model][person] = arr[:]
@@ -554,7 +559,13 @@ def collect_person_trend():
     for (proj, model, person, sev, ph) in all_sev_keys:
         arr = [day_sev_counts.get(ds, {}).get((proj, model, person, sev, ph), 0) for ds in recent_dates]
         by_phase_sev_project_model.setdefault(ph, {}).setdefault(proj, {}).setdefault(model, {}).setdefault(person, {})[sev] = arr[:]
-        by_phase_sev_model.setdefault(ph, {}).setdefault(model, {}).setdefault(person, {})[sev] = arr[:]
+        _phs = by_phase_sev_model.setdefault(ph, {}).setdefault(model, {}).setdefault(person, {})
+        _phs_slot = _phs.get(sev)
+        if _phs_slot is None:
+            _phs[sev] = arr[:]
+        else:
+            for i, v in enumerate(arr):
+                _phs_slot[i] += v
         sp = by_sev_project_model.setdefault(proj, {}).setdefault(model, {}).setdefault(person, {})
         s1 = sp.get(sev)
         if s1 is None:
@@ -614,6 +625,31 @@ def collect_person_trend():
             else:
                 for i, v in enumerate(arr):
                     slot[i] += v
+
+    # —— 自检：同一人「按人日汇总」与「按严重程度汇总」最新一天必须相等（表 vs 图）——
+    def _last(a):
+        return (a or [0] * len(recent_dates))[-1]
+
+    def _sev_last(pc):
+        return sum(_last((pc or {}).get(k)) for k in ('严重', '一般', '优化建议'))
+
+    _mismatch = []
+    for _model in set(by_model) | set(by_sev_model):
+        _a, _b = by_model.get(_model, {}), by_sev_model.get(_model, {})
+        for _p in set(_a) | set(_b):
+            if _last(_a.get(_p)) != _sev_last(_b.get(_p)):
+                _mismatch.append(('机型', _model, _p, _last(_a.get(_p)), _sev_last(_b.get(_p))))
+    for _ph in set(by_phase_model) | set(by_phase_sev_model):
+        for _model in set(by_phase_model.get(_ph, {})) | set(by_phase_sev_model.get(_ph, {})):
+            _a = by_phase_model.get(_ph, {}).get(_model, {})
+            _b = by_phase_sev_model.get(_ph, {}).get(_model, {})
+            for _p in set(_a) | set(_b):
+                if _last(_a.get(_p)) != _sev_last(_b.get(_p)):
+                    _mismatch.append(('阶段' + str(_ph), _model, _p, _last(_a.get(_p)), _sev_last(_b.get(_p))))
+    if _mismatch:
+        _log('[WARN] 负责人表与柱状图口径不一致 %d 处，例：%s' % (len(_mismatch), _mismatch[:5]))
+    else:
+        _log('[OK] 负责人表与柱状图口径一致（机型/阶段维度，最新一天）')
 
     _log(f'[INFO] 负责人走势: {len(dates_meta)} 个日期, {len(by_model)} 个机型, '
          f'{len(by_project_model)} 个项目维度, {len(by_phase_model)} 个计划解决阶段, '
