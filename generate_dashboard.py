@@ -318,6 +318,14 @@ def split_owners(person_str):
 _DIRTY_OWNERS = []
 
 
+def _disp_person(v):
+    """显示用责任人原文：空/nan → 未分配，其余原样（仅去首尾空格）"""
+    s = str(v if v is not None else '').strip()
+    if s.lower() in ('nan', 'none', 'nat', ''):
+        return '未分配'
+    return s
+
+
 def build_details_list(df):
     items = []
     for _, row in df.iterrows():
@@ -329,8 +337,10 @@ def build_details_list(df):
         items.append({
             'id': str(row.get('问题编号', '')),
             'name': str(row.get('问题名称', ''))[:80],
-            'person': ','.join(split_owners(row.get('流程未执行人', ''))),
-            'personKey': (split_owners(row.get('流程未执行人', '')) or [''])[0],
+            # 显示：保留 PLM 原文（只去首尾空格），便于与 PLM 逐条对账
+            # 计数：一律用 personKey = 第一个责任人（同名重复/多人协作都不重复计）
+            'person': _disp_person(row.get('流程未执行人', '')),
+            'personKey': (split_owners(row.get('流程未执行人', '')) or ['未分配'])[0],
             'model': str(row.get('机型', '')),
             'project': project,
             'status': str(row.get('问题状态', '')),
