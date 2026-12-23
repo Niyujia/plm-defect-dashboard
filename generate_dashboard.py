@@ -2193,26 +2193,38 @@ const barTotalPlugin = {{
     const opt = (chart.options.plugins && chart.options.plugins.barTotal) || {{}};
     if (opt.enabled === false) return;
     const ctx = chart.ctx;
+    const horiz = chart.options.indexAxis === 'y';
     ctx.save();
     ctx.font = 'bold 11px "Microsoft YaHei","PingFang SC",sans-serif';
     ctx.fillStyle = '#37474f';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
+    ctx.textAlign = horiz ? 'left' : 'center';
+    ctx.textBaseline = horiz ? 'middle' : 'bottom';
     const n = (chart.data.labels || []).length;
     for (let i = 0; i < n; i++) {{
-      let total = 0, xMax = null, yy = null;
+      let total = 0, xMax = null, yy = null, xc = null, yTop = null;
       chart.data.datasets.forEach(function(ds, di) {{
         const meta = chart.getDatasetMeta(di);
         if (meta.hidden) return;
         const el = meta.data[i];
         if (!el) return;
         total += Number(ds.data[i]) || 0;
-        const right = Math.max(el.x, el.base);
-        if (xMax === null || right > xMax) xMax = right;
-        if (yy === null) yy = el.y;
+        if (horiz) {{
+          const right = Math.max(el.x, el.base);
+          if (xMax === null || right > xMax) xMax = right;
+          if (yy === null) yy = el.y;
+        }} else {{
+          if (xc === null) xc = el.x;
+          if (yTop === null || el.y < yTop) yTop = el.y;
+        }}
       }});
-      if (!total || xMax === null) continue;
-      ctx.fillText(total, xMax + 5, yy);
+      if (!total) continue;
+      if (horiz) {{
+        if (xMax === null) continue;
+        ctx.fillText(total, xMax + 5, yy);
+      }} else {{
+        if (yTop === null) continue;
+        ctx.fillText(total, xc, yTop - 4);
+      }}
     }}
     ctx.restore();
   }}
@@ -2879,8 +2891,10 @@ function renderPersonBarChart(barData) {{
           color: '#fff',
           font: {{ weight: 'bold', size: 9 }},
           formatter: function(v) {{ return v > 0 ? v : ''; }}
-        }}
+        }},
+        barTotal: {{ enabled: true }}
       }},
+      layout: {{ padding: {{ top: 16, right: horiz ? 30 : 8 }} }},
       scales: horiz ? {{
         x: {{ stacked: true, beginAtZero: true, ticks: {{ stepSize: 1, font: {{ size: 10 }} }}, grid: {{ color: 'rgba(0,0,0,.06)' }} }},
         y: {{ stacked: true, ticks: {{ font: {{ size: 11 }}, autoSkip: false, color: '#37474f' }}, grid: {{ display: false }} }}
@@ -2889,7 +2903,7 @@ function renderPersonBarChart(barData) {{
         y: {{ stacked: true, beginAtZero: true, ticks: {{ stepSize: 1, font: {{ size: 10 }} }}, grid: {{ color: 'rgba(0,0,0,.06)' }} }}
       }}
     }},
-    plugins: [ChartDataLabels]
+    plugins: [ChartDataLabels, barTotalPlugin]
   }});
 }}
 
