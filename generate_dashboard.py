@@ -659,7 +659,13 @@ def collect_person_trend():
     for (proj, model, grp, ph) in all_group_keys:
         arr = [day_group_counts.get(ds, {}).get((proj, model, grp, ph), 0) for ds in recent_dates]
         by_phase_project_group_model.setdefault(ph, {}).setdefault(proj, {}).setdefault(model, {})[grp] = arr[:]
-        by_phase_group_model.setdefault(ph, {}).setdefault(model, {})[grp] = arr[:]
+        _phg = by_phase_group_model.setdefault(ph, {}).setdefault(model, {})
+        _phg_slot = _phg.get(grp)
+        if _phg_slot is None:
+            _phg[grp] = arr[:]
+        else:
+            for i, v in enumerate(arr):
+                _phg_slot[i] += v
         for bucket, key_path in ((by_project_group_model, (proj, model)), (by_group_model, (model,))):
             dct = bucket
             for k in key_path:
@@ -691,6 +697,12 @@ def collect_person_trend():
             for _p in set(_a) | set(_b):
                 if _last(_a.get(_p)) != _sev_last(_b.get(_p)):
                     _mismatch.append(('阶段' + str(_ph), _model, _p, _last(_a.get(_p)), _sev_last(_b.get(_p))))
+    for _ph in set(by_phase_model) | set(by_phase_group_model):
+        for _model in set(by_phase_model.get(_ph, {})) | set(by_phase_group_model.get(_ph, {})):
+            _psum = sum(_last(v) for v in by_phase_model.get(_ph, {}).get(_model, {}).values())
+            _gsum = sum(_last(v) for v in by_phase_group_model.get(_ph, {}).get(_model, {}).values())
+            if _psum != _gsum:
+                _mismatch.append(('阶段组维度' + str(_ph), _model, '按人合计', _psum, _gsum))
     if _mismatch:
         _log('[WARN] 负责人表与柱状图口径不一致 %d 处，例：%s' % (len(_mismatch), _mismatch[:5]))
     else:
