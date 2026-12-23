@@ -230,9 +230,8 @@ def get_group_for_person(person_str):
     p2g, _, _, _ = _personnel_data()
     if not p2g:  # 回退到旧逻辑
         return '未分配'
-    # 按逗号拆分，匹配第一个有分组的人
-    for p in str(person_str).split(','):
-        p = p.strip()
+    # 按规范化后的责任人顺序，匹配第一个有分组的人
+    for p in split_owners(person_str):
         if p in p2g:
             return p2g[p]
     return '未分配'
@@ -298,6 +297,27 @@ def calc_overview(df):
     }
 
 
+_OWNER_SPLIT = re.compile(r'[,，、;；]')
+
+
+def split_owners(person_str):
+    """拆分责任人，去空格、去同名重复（如「邓延军,邓延军」→['邓延军']）"""
+    if person_str is None:
+        return []
+    s = str(person_str).strip()
+    if s.lower() in ('nan', 'none', 'nat', ''):
+        return []
+    out = []
+    for x in _OWNER_SPLIT.split(s):
+        x = x.strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+_DIRTY_OWNERS = []
+
+
 def build_details_list(df):
     items = []
     for _, row in df.iterrows():
@@ -309,7 +329,8 @@ def build_details_list(df):
         items.append({
             'id': str(row.get('问题编号', '')),
             'name': str(row.get('问题名称', ''))[:80],
-            'person': str(row.get('流程未执行人', '')),
+            'person': ','.join(split_owners(row.get('流程未执行人', ''))),
+            'personKey': (split_owners(row.get('流程未执行人', '')) or [''])[0],
             'model': str(row.get('机型', '')),
             'project': project,
             'status': str(row.get('问题状态', '')),
@@ -318,7 +339,21 @@ def build_details_list(df):
             'round': normalize_round(row.get('测试轮数')),
             'rawRound': str(row.get('测试轮数', '')).strip(),
             'resolvePhase': str(row.get('计划解决阶段', '')),
+            '_owners': split_owners(row.get('流程未执行人', '')),
         })
+        _raw = [x.strip() for x in _OWNER_SPLIT.split(str(row.get('流程未执行人', '') or '')) if x.strip()]
+        if len(set(_raw)) < len(_raw) and len(_raw) > 0:
+            _DIRTY_OWNERS.append(('同名重复', str(row.get('问题编号', '')), str(row.get('流程未执行人', ''))))
+        elif len(set(_raw)) > 1:
+            _DIRTY_OWNERS.append(('多人协作', str(row.get('问题编号', '')), str(row.get('流程未执行人', ''))))
+    _dup = [x for x in _DIRTY_OWNERS if x[0] == '同名重复']
+    _multi = [x for x in _DIRTY_OWNERS if x[0] == '多人协作']
+    if _dup:
+        _log('[WARN] 责任人写成同名重复 %d 条（已在看板内去重，建议在 PLM 改单）：%s' % (len(_dup), _dup[:5]))
+    if _multi:
+        _log('[INFO] 多人协作（一行多责任人）%d 条，看板按第一个责任人计入个人数、按整条计入组数' % len(_multi))
+    for it in items:
+        it.pop('_owners', None)
     return items
 
 
@@ -2216,7 +2251,7 @@ function renderGroupChart() {{
       else bySev.norm++;
     }});
     // 组内实际缺陷责任人（去重），供无组负责人映射时兜底显示「组名-责任人」
-    const persons = Array.from(new Set(items.map(function(d) {{ return (d.person||'').trim(); }}).filter(function(p) {{ return p && p !== 'nan'; }})));
+    const persons = Array.from(new Set(items.map(function(d) {{ return ((d.personKey||d.person)||'').trim(); }}).filter(function(p) {{ return p && p !== 'nan'; }})));
     return {{ g:g, severe:bySev.severe, norm:bySev.norm, sug:bySev.sug,
              total: bySev.severe + bySev.norm + bySev.sug, persons:persons }};
   }});
