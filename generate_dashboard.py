@@ -497,13 +497,12 @@ def collect_person_trend():
                 (p_, m_, g_, ph_): int(c_)
                 for (p_, m_, g_, ph_), c_ in df.groupby(['_project', '_model', '_grp', '_phase']).size().items()
             }
-            # 人员维度：需要「流程未执行人」非空
-            df = df[df['流程未执行人'].notna()].copy()
-            # 同一行内重名去重（如「李德权,李德权」只算一次）
-            df['_person'] = df['流程未执行人'].astype(str).str.split(',').apply(
-                lambda lst: list(dict.fromkeys([x.strip() for x in lst if x and x.strip()])))
-            df = df.explode('_person')
-            df = df[(df['_person'] != 'nan') & (df['_person'] != '')]
+            # 人员维度：取「流程未执行人」第一个名字（主责人），与「各组未修复缺陷分布」同口径
+            # ——多人协同时不再给每个协办人都 +1，保证 各人合计 = 组合计 = KPI 未修复
+            df['_person'] = df['流程未执行人'].astype(str).str.split(',').str[0].str.strip()
+            # 责任人缺失的记录也保留，归入「未分配」，保证 各人合计 = 组合计 = KPI 未修复
+            df['_person'] = df['_person'].fillna('未分配')
+            df.loc[df['_person'].isin(['', 'nan', 'None', 'NaN']), '_person'] = '未分配'
             if len(df) == 0:
                 continue
             day_counts[date_str] = {
@@ -2691,7 +2690,7 @@ function renderPersonTrend() {{
 
   // 柱状图（最新一天，堆叠）
   document.querySelector('#personBarWrap h3').innerHTML = isAll
-    ? '📊 负责人缺陷数量排行 <small style="color:#999;font-weight:400;">（全部组别，最新一天，按数量降序）</small>'
+    ? '📊 负责人缺陷数量排行 <small style="color:#999;font-weight:400;">（全部组别，最新一天，按数量降序，TOP 20）</small>'
     : '📊 组内各负责人缺陷数量 <small style="color:#999;font-weight:400;">（最新一天，按严重程度堆叠）</small>';
   const barData = personKeys.map(p => {{
     const sv = sevAgg[p] || {{ 严重: 0, 一般: 0, 优化建议: 0 }};
@@ -2703,7 +2702,8 @@ function renderPersonTrend() {{
       value: (sv['严重'] || 0) + (sv['一般'] || 0) + (sv['优化建议'] || 0)
     }};
   }}).filter(d => d.value > 0).sort((a, b) => b.value - a.value);
-  renderPersonBarChart(barData);
+  // 排行模式人数很多：取 TOP 20（其余见左侧表格），否则名字排不开
+  renderPersonBarChart(isAll && barData.length > 20 ? barData.slice(0, 20) : barData);
 
   // 根据表格高度自适应布局：表格矮→左2右1，表格高→左1右2
   relayoutPerson();
@@ -2766,25 +2766,32 @@ function downloadTablePNG() {{
 }}
 
 function renderPersonBarChart(barData) {{
-  const ctxBar = document.getElementById('personBarChart').getContext('2d');
+  const canvas = document.getElementById('personBarChart');
+  const ctxBar = canvas.getContext('2d');
   if (personBarChart) personBarChart.destroy();
-  if (barData.length === 0) return;
+  const wrap = canvas.parentElement;
+  if (!barData || barData.length === 0) {{
+    if (wrap) wrap.style.height = '250px';
+    return;
+  }}
+  // 人数多（排行模式）→ 横向条形图：每人一行，名字能完整显示；人数少（单组）→ 竖向堆叠
+  const horiz = barData.length > 10;
+  if (wrap) wrap.style.height = (horiz ? Math.max(250, barData.length * 22 + 46) : 300) + 'px';
+  const dsList = [
+    {{ label: '严重', data: barData.map(d => d.sev), backgroundColor: '#D32F2F', borderColor: '#B71C1C', borderWidth: 1, borderRadius: 0, stack: 'psev' }},
+    {{ label: '一般', data: barData.map(d => d.norm), backgroundColor: '#1976D2', borderColor: '#0D47A1', borderWidth: 1, borderRadius: 0, stack: 'psev' }},
+    {{ label: '优化建议', data: barData.map(d => d.sug), backgroundColor: '#388E3C', borderColor: '#1B5E20', borderWidth: 1, borderRadius: 4, stack: 'psev' }}
+  ];
   personBarChart = new Chart(ctxBar, {{
     type: 'bar',
-    data: {{
-      labels: barData.map(d => d.name),
-      datasets: [
-        {{ label: '严重', data: barData.map(d => d.sev), backgroundColor: '#D32F2F', borderColor: '#B71C1C', borderWidth: 1, borderRadius: 0, stack: 'psev' }},
-        {{ label: '一般', data: barData.map(d => d.norm), backgroundColor: '#1976D2', borderColor: '#0D47A1', borderWidth: 1, borderRadius: 0, stack: 'psev' }},
-        {{ label: '优化建议', data: barData.map(d => d.sug), backgroundColor: '#388E3C', borderColor: '#1B5E20', borderWidth: 1, borderRadius: 4, stack: 'psev' }}
-      ]
-    }},
+    data: {{ labels: barData.map(d => d.name), datasets: dsList }},
     options: {{
+      indexAxis: horiz ? 'y' : 'x',
       responsive: true,
       maintainAspectRatio: false,
       plugins: {{
         legend: {{ position: 'top', labels: {{ usePointStyle: true, boxWidth: 8, padding: 10, font: {{ size: 10 }} }} }},
-        tooltip: {{ backgroundColor: 'rgba(0,0,0,.8)', padding: 10, cornerRadius: 6, callbacks: {{ label: function(ctx) {{ return ctx.dataset.label + ': ' + ctx.parsed.y; }} }} }},
+        tooltip: {{ backgroundColor: 'rgba(0,0,0,.8)', padding: 10, cornerRadius: 6, callbacks: {{ label: function(ctx) {{ return ctx.dataset.label + ': ' + ctx.parsed[ctx.parsed.x !== undefined && horiz ? 'x' : 'y']; }} }} }},
         datalabels: {{
           anchor: 'center',
           align: 'center',
@@ -2793,8 +2800,11 @@ function renderPersonBarChart(barData) {{
           formatter: function(v) {{ return v > 0 ? v : ''; }}
         }}
       }},
-      scales: {{
-        x: {{ stacked: true, ticks: {{ font: {{ size: 10 }} }}, grid: {{ display: false }} }},
+      scales: horiz ? {{
+        x: {{ stacked: true, beginAtZero: true, ticks: {{ stepSize: 1, font: {{ size: 10 }} }}, grid: {{ color: 'rgba(0,0,0,.06)' }} }},
+        y: {{ stacked: true, ticks: {{ font: {{ size: 11 }}, autoSkip: false, color: '#37474f' }}, grid: {{ display: false }} }}
+      }} : {{
+        x: {{ stacked: true, ticks: {{ font: {{ size: 10 }}, autoSkip: false, maxRotation: 45, minRotation: 0 }}, grid: {{ display: false }} }},
         y: {{ stacked: true, beginAtZero: true, ticks: {{ stepSize: 1, font: {{ size: 10 }} }}, grid: {{ color: 'rgba(0,0,0,.06)' }} }}
       }}
     }},
